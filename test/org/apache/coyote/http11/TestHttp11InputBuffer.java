@@ -29,11 +29,17 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
+import org.apache.catalina.authenticator.BasicAuthenticator;
 import org.apache.catalina.connector.Connector;
+import org.apache.catalina.realm.NullRealm;
 import org.apache.catalina.startup.SimpleHttpClient;
 import org.apache.catalina.startup.TesterServlet;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
+import org.apache.tomcat.util.buf.ByteChunk;
+import org.apache.tomcat.util.descriptor.web.LoginConfig;
+import org.apache.tomcat.util.descriptor.web.SecurityCollection;
+import org.apache.tomcat.util.descriptor.web.SecurityConstraint;
 import org.apache.tomcat.util.http.Method;
 
 public class TestHttp11InputBuffer extends TomcatBaseTest {
@@ -575,6 +581,67 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
         client.doRequest();
         Assert.assertTrue(client.getResponseLine(), client.isResponse400());
         Assert.assertTrue(client.isResponseBodyOK());
+    }
+
+
+    @Test
+    public void testInvalidHttp09Method() {
+
+        String[] request = new String[1];
+        request[0] = "POST /test" + CRLF;
+
+        InvalidClient client = new InvalidClient(request);
+
+        client.doRequest();
+        // The response in that case is HTTP/0.9 so only the body
+        Assert.assertTrue(client.getResponseLine(), client.getResponseLine().contains("400"));
+        Assert.assertTrue(client.isResponseBodyOK());
+    }
+
+
+    @Test
+    public void testInvalidHttp09MethodHeadConstraintBypass() throws Exception {
+
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctx = tomcat.addContext("", TEMP_DIR);
+        Tomcat.addServlet(ctx, "test", new TesterServlet());
+        ctx.addServletMappingDecoded("/test", "test");
+
+        // Deny GET (but not HEAD) requests to /test
+        LoginConfig loginConfig = new LoginConfig();
+        loginConfig.setAuthMethod("BASIC");
+        ctx.setLoginConfig(loginConfig);
+        ctx.getPipeline().addValve(new BasicAuthenticator());
+        ctx.setRealm(new NullRealm());
+
+        SecurityCollection collection = new SecurityCollection();
+        collection.addPatternDecoded("/test");
+        collection.addMethod(Method.GET);
+        SecurityConstraint constraint = new SecurityConstraint();
+        constraint.setAuthConstraint(true);
+        constraint.addCollection(collection);
+        ctx.addConstraint(constraint);
+
+        tomcat.start();
+
+        // HTTP/1.1 GET is denied by the constraint
+        ByteChunk bc = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/test", bc, null);
+        Assert.assertEquals(HttpServletResponse.SC_FORBIDDEN, rc);
+
+        // HTTP/0.9 has no HEAD so the request must not be processed as GET
+        SimpleHttpClient client = new Client(getPort());
+        client.setRequest(new String[] { "HEAD /test" + CRLF });
+        client.connect();
+        client.processRequest();
+        client.disconnect();
+
+        // The response in that case is HTTP/0.9 so only the body
+        Assert.assertNotNull(client.getResponseLine());
+        // The protected GET content must not be returned
+        Assert.assertNotEquals("OK", client.getResponseLine());
+        Assert.assertTrue(client.getResponseLine(), client.getResponseLine().contains("400"));
     }
 
 
