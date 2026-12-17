@@ -53,6 +53,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import javax.net.ssl.CertPathTrustManagerParameters;
 import javax.net.ssl.HttpsURLConnection;
@@ -105,6 +106,14 @@ public class TestOcspIntegration extends TomcatBaseTest {
     private static final String OCSP_CLIENT_CERT_GOOD_RESPONSE = "ocsp-client-good.der";
     private static final String OCSP_CLIENT_CERT_REVOKED_RESPONSE = "ocsp-client-revoked.der";
     private static final String OCSP_RESPONDER_KEY_PATH = "ocsp-responder-key.pem";
+    /*
+     * DER encoded OCSPResponse (RFC 6960, section 4.2.1) that only contains an unsuccessful responseStatus.
+     */
+    private static final byte[] OCSP_RESPONSE_MALFORMED_REQUEST = { 0x30, 0x03, 0x0A, 0x01, 0x01 };
+    private static final byte[] OCSP_RESPONSE_INTERNAL_ERROR = { 0x30, 0x03, 0x0A, 0x01, 0x02 };
+    private static final byte[] OCSP_RESPONSE_TRY_LATER = { 0x30, 0x03, 0x0A, 0x01, 0x03 };
+    private static final byte[] OCSP_RESPONSE_SIG_REQUIRED = { 0x30, 0x03, 0x0A, 0x01, 0x05 };
+    private static final byte[] OCSP_RESPONSE_UNAUTHORIZED = { 0x30, 0x03, 0x0A, 0x01, 0x06 };
     private static final DateTimeFormatter GENERALIZED_TIME =
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss'Z'").withZone(ZoneOffset.UTC);
 
@@ -199,6 +208,70 @@ public class TestOcspIntegration extends TomcatBaseTest {
                 () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
     }
 
+    @Test(expected = SSLHandshakeException.class)
+    public void testOcspUnknown_ServerVerifiesClientCertificateOnly() throws Exception {
+        Assume.assumeFalse("BoringSSL does not support OCSP in a compatible way",
+                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        Assume.assumeTrue("The OCSP responder key is required to sign a response with an unknown status",
+                new File(getPath(OCSP_RESPONDER_KEY_PATH)).isFile());
+        // A valid, signed response that reports the status of the client certificate as unknown. Not soft-failable.
+        testOCSPWithClientResponder(Files.readAllBytes(new File(getPath(OCSP_CLIENT_CERT_GOOD_RESPONSE)).toPath()),
+                fakeOcspResponder -> fakeOcspResponder.unknownStatus = true,
+                () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+    }
+
+    @Test(expected = SSLHandshakeException.class)
+    public void testOcspUnauthorized_ServerVerifiesClientCertificateOnly() throws Exception {
+        Assume.assumeFalse("BoringSSL does not support OCSP in a compatible way",
+                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        // Not soft-failable
+        testOCSPWithRawClientResponse(OCSP_RESPONSE_UNAUTHORIZED, HttpServletResponse.SC_OK,
+                () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+    }
+
+    @Test(expected = SSLHandshakeException.class)
+    public void testOcspMalformedRequest_ServerVerifiesClientCertificateOnly() throws Exception {
+        Assume.assumeFalse("BoringSSL does not support OCSP in a compatible way",
+                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        // Not soft-failable
+        testOCSPWithRawClientResponse(OCSP_RESPONSE_MALFORMED_REQUEST, HttpServletResponse.SC_OK,
+                () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+    }
+
+    @Test(expected = SSLHandshakeException.class)
+    public void testOcspSigRequired_ServerVerifiesClientCertificateOnly() throws Exception {
+        Assume.assumeFalse("BoringSSL does not support OCSP in a compatible way",
+                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        // Not soft-failable
+        testOCSPWithRawClientResponse(OCSP_RESPONSE_SIG_REQUIRED, HttpServletResponse.SC_OK,
+                () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+    }
+
+    @Test
+    public void testOcspTryLater_ServerVerifiesClientCertificateOnly() throws Exception {
+        // Soft-failable: consistent with JSSE
+        testOCSPWithRawClientResponse(OCSP_RESPONSE_TRY_LATER, HttpServletResponse.SC_OK,
+                () -> Assert.assertEquals(HttpServletResponse.SC_OK,
+                        testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false)));
+    }
+
+    @Test
+    public void testOcspInternalError_ServerVerifiesClientCertificateOnly() throws Exception {
+        // Soft-failable: consistent with JSSE
+        testOCSPWithRawClientResponse(OCSP_RESPONSE_INTERNAL_ERROR, HttpServletResponse.SC_OK,
+                () -> Assert.assertEquals(HttpServletResponse.SC_OK,
+                        testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false)));
+    }
+
+    @Test(expected = SSLHandshakeException.class)
+    public void testOcspHttpError_ServerVerifiesClientCertificateOnly() throws Exception {
+        Assume.assumeFalse("BoringSSL does not support OCSP in a compatible way",
+                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        // The responder fails with an HTTP error rather than returning an OCSP response
+        testOCSPWithRawClientResponse(OCSP_RESPONSE_INTERNAL_ERROR, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+                () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+    }
+
     @Test
     public void testOcsp_NoVerification() throws Exception {
         testOCSPWithClientResponder(OCSP_CLIENT_CERT_REVOKED_RESPONSE, () -> Assert
@@ -236,12 +309,28 @@ public class TestOcspIntegration extends TomcatBaseTest {
 
     private void testOCSPWithClientResponder(String clientResponsePath, boolean tamperSignature,
             TestOCSPAction testOCSPAction) throws Exception {
+        testOCSPWithClientResponder(Files.readAllBytes(new File(getPath(clientResponsePath)).toPath()),
+                fakeOcspResponder -> fakeOcspResponder.tamperSignature = tamperSignature, testOCSPAction);
+    }
+
+    /*
+     * The provided response is returned as is, without being refreshed and signed again.
+     */
+    private void testOCSPWithRawClientResponse(byte[] clientResponse, int httpStatus, TestOCSPAction testOCSPAction)
+            throws Exception {
+        testOCSPWithClientResponder(clientResponse, fakeOcspResponder -> {
+            fakeOcspResponder.rawResponse = true;
+            fakeOcspResponder.httpStatus = httpStatus;
+        }, testOCSPAction);
+    }
+
+    private void testOCSPWithClientResponder(byte[] clientResponse, Consumer<FakeOcspResponder> configurer,
+            TestOCSPAction testOCSPAction) throws Exception {
         final int ocspResponderPortForClient = 8889;
         Assume.assumeTrue("Port " + ocspResponderPortForClient + " is not available.",
                 isPortAvailable(ocspResponderPortForClient));
-        try (FakeOcspResponder fakeOcspResponder = new FakeOcspResponder(
-                Files.readAllBytes(new File(getPath(clientResponsePath)).toPath()), ocspResponderPortForClient)) {
-            fakeOcspResponder.tamperSignature = tamperSignature;
+        try (FakeOcspResponder fakeOcspResponder = new FakeOcspResponder(clientResponse, ocspResponderPortForClient)) {
+            configurer.accept(fakeOcspResponder);
             fakeOcspResponder.start();
             testOCSPAction.execute();
         }
@@ -411,7 +500,7 @@ public class TestOcspIntegration extends TomcatBaseTest {
      * available (generate-ocsp-test-artifacts.sh provides it), the pre-generated
      * response is updated so it is produced now and it is then signed again.
      */
-    private static byte[] refreshResponse(byte[] ocspResponse) throws Exception {
+    private static byte[] refreshResponse(byte[] ocspResponse, boolean unknownStatus) throws Exception {
         byte[] der = ocspResponse.clone();
         File keyFile = new File(getPath(OCSP_RESPONDER_KEY_PATH));
         if (!keyFile.isFile()) {
@@ -434,6 +523,10 @@ public class TestOcspIntegration extends TomcatBaseTest {
         while (pos < responsesEnd) {
             element = parseElement(der, pos);                   // SingleResponse
             int singlePos = skipElement(der, element[0]);       // certID
+            if (unknownStatus && der[singlePos] == (byte) 0x80) {
+                // Replace good [0] IMPLICIT NULL with unknown [2] IMPLICIT NULL
+                der[singlePos] = (byte) 0x82;
+            }
             singlePos = skipElement(der, singlePos);            // certStatus
             setTime(der, singlePos, now);                       // thisUpdate
             pos = element[0] + element[1];
@@ -513,6 +606,9 @@ public class TestOcspIntegration extends TomcatBaseTest {
         private boolean strictPath = false;
         private String path = "/ocsp";
         private boolean tamperSignature = false;
+        private boolean unknownStatus = false;
+        private boolean rawResponse = false;
+        private int httpStatus = HttpServletResponse.SC_OK;
 
         FakeOcspResponder(boolean strictPath, String path, byte[] ocspResponse, int port) {
             this(ocspResponse, port);
@@ -537,17 +633,21 @@ public class TestOcspIntegration extends TomcatBaseTest {
                     }
                 }
                 byte[] body;
-                try {
-                    body = refreshResponse(ocspResponse);
-                } catch (Exception e) {
-                    throw new IOException(e);
+                if (rawResponse) {
+                    body = ocspResponse.clone();
+                } else {
+                    try {
+                        body = refreshResponse(ocspResponse, unknownStatus);
+                    } catch (Exception e) {
+                        throw new IOException(e);
+                    }
                 }
                 if (tamperSignature) {
                     tamperSignature(body);
                 }
                 Headers headers = httpExchange.getResponseHeaders();
                 headers.add("Content-Type", "application/ocsp-response");
-                httpExchange.sendResponseHeaders(HttpServletResponse.SC_OK, body.length);
+                httpExchange.sendResponseHeaders(httpStatus, body.length);
                 try (OutputStream os = httpExchange.getResponseBody()) {
                     os.write(body);
                 }
