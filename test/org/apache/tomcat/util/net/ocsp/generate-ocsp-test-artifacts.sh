@@ -26,6 +26,7 @@
 #   ocsp-client-good.der
 #   ocsp-client-revoked.der
 #   ocsp-good.der
+#   ocsp-responder-key.pem
 #   ocsp-revoked.der
 #   server-cert.pem
 #   server-key.pem
@@ -132,6 +133,7 @@ printf "Done.\r\n"
 
 cp certs/ca-cert.pem ..
 cp private/server.key.pem ../server-key.pem
+cp private/ocsp.key.pem ../ocsp-responder-key.pem
 cp certs/server.cert.pem ../server-cert.pem
 
 printf "Creating PKCS12 client's truststore (trustStore.p12) with the CA...\r\n"

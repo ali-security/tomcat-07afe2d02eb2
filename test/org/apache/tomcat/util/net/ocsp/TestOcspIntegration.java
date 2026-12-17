@@ -26,9 +26,11 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
+import java.security.Signature;
 import java.security.cert.CRLReason;
 import java.security.cert.CertPathValidator;
 import java.security.cert.CertPathValidatorException;
@@ -39,6 +41,9 @@ import java.security.cert.PKIXRevocationChecker;
 import java.security.cert.TrustAnchor;
 import java.security.cert.X509CertSelector;
 import java.security.cert.X509Certificate;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
@@ -75,6 +80,9 @@ import org.apache.tomcat.util.net.Constants;
 import org.apache.tomcat.util.net.SSLHostConfig;
 import org.apache.tomcat.util.net.SSLHostConfigCertificate;
 import org.apache.tomcat.util.net.TesterSupport;
+import org.apache.tomcat.util.net.jsse.PEMFile;
+import org.apache.tomcat.util.net.openssl.OpenSSLConf;
+import org.apache.tomcat.util.net.openssl.OpenSSLConfCmd;
 import org.apache.tomcat.util.net.openssl.OpenSSLStatus;
 
 import com.sun.net.httpserver.Headers;
@@ -96,6 +104,9 @@ public class TestOcspIntegration extends TomcatBaseTest {
     private static final String CLIENT_KEYSTORE_PASS = "client-password";
     private static final String OCSP_CLIENT_CERT_GOOD_RESPONSE = "ocsp-client-good.der";
     private static final String OCSP_CLIENT_CERT_REVOKED_RESPONSE = "ocsp-client-revoked.der";
+    private static final String OCSP_RESPONDER_KEY_PATH = "ocsp-responder-key.pem";
+    private static final DateTimeFormatter GENERALIZED_TIME =
+            DateTimeFormatter.ofPattern("yyyyMMddHHmmss'Z'").withZone(ZoneOffset.UTC);
 
     @Parameterized.Parameters(name = "{0}")
     public static Collection<Object[]> parameters() {
@@ -170,6 +181,24 @@ public class TestOcspIntegration extends TomcatBaseTest {
                 () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
     }
 
+    @Test(expected = SSLHandshakeException.class)
+    public void testOcspTamperedSignature_ServerVerifiesClientCertificateOnly() throws Exception {
+        Assume.assumeFalse("BoringSSL does not support OCSP in a compatible way",
+                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        // A good response for the client certificate that has been modified after it was signed
+        testOCSPWithClientResponder(OCSP_CLIENT_CERT_GOOD_RESPONSE, true,
+                () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+    }
+
+    @Test(expected = SSLHandshakeException.class)
+    public void testOcspOtherCertificate_ServerVerifiesClientCertificateOnly() throws Exception {
+        Assume.assumeFalse("BoringSSL does not support OCSP in a compatible way",
+                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        // A valid response that does not contain a status for the client certificate
+        testOCSPWithClientResponder(OCSP_SERVER_CERT_GOOD_RESPONSE,
+                () -> testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false));
+    }
+
     @Test
     public void testOcsp_NoVerification() throws Exception {
         testOCSPWithClientResponder(OCSP_CLIENT_CERT_REVOKED_RESPONSE, () -> Assert
@@ -202,11 +231,17 @@ public class TestOcspIntegration extends TomcatBaseTest {
 
     private void testOCSPWithClientResponder(String clientResponsePath, TestOCSPAction testOCSPAction)
             throws Exception {
+        testOCSPWithClientResponder(clientResponsePath, false, testOCSPAction);
+    }
+
+    private void testOCSPWithClientResponder(String clientResponsePath, boolean tamperSignature,
+            TestOCSPAction testOCSPAction) throws Exception {
         final int ocspResponderPortForClient = 8889;
         Assume.assumeTrue("Port " + ocspResponderPortForClient + " is not available.",
                 isPortAvailable(ocspResponderPortForClient));
         try (FakeOcspResponder fakeOcspResponder = new FakeOcspResponder(
                 Files.readAllBytes(new File(getPath(clientResponsePath)).toPath()), ocspResponderPortForClient)) {
+            fakeOcspResponder.tamperSignature = tamperSignature;
             fakeOcspResponder.start();
             testOCSPAction.execute();
         }
@@ -233,7 +268,8 @@ public class TestOcspIntegration extends TomcatBaseTest {
         File certificateFile = new File(getPath(SERVER_CERTIFICATE_PATH));
         File certificateKeyFile = new File(getPath(SERVER_CERTIFICATE_KEY_PATH));
         File certificateChainFile = new File(getPath(CA_CERTIFICATE_PATH));
-        initSsl(tomcat, serverSideVerificationEnabled, certificateFile, certificateKeyFile, certificateChainFile);
+        initSsl(tomcat, serverSideVerificationEnabled, certificateFile, certificateKeyFile, certificateChainFile,
+                sslImplementationName);
 
         TesterSupport.configureSSLImplementation(tomcat, sslImplementationName, useOpenSSL);
 
@@ -273,7 +309,7 @@ public class TestOcspIntegration extends TomcatBaseTest {
     }
 
     private static void initSsl(Tomcat tomcat, boolean serverSideVerificationEnabled, File certificateFile,
-            File certificateKeyFile, File certificateChainFile) {
+            File certificateKeyFile, File certificateChainFile, String sslImplementationName) {
         Connector connector = tomcat.getConnector();
         connector.setSecure(true);
         connector.setProperty("SSLEnabled", "true");
@@ -290,6 +326,16 @@ public class TestOcspIntegration extends TomcatBaseTest {
             sslHostConfig.setCertificateVerification("optionalNoCA");
         }
         sslHostConfig.setCaCertificateFile(certificateChainFile.getAbsolutePath());
+        if ("org.apache.tomcat.util.net.openssl.panama.OpenSSLImplementation".equals(sslImplementationName)) {
+            // Need to use OpenSSLConf settings
+            OpenSSLConf conf = new OpenSSLConf();
+            sslHostConfig.setOpenSslConf(conf);
+            // Verification
+            OpenSSLConfCmd cmd = new OpenSSLConfCmd();
+            cmd.setName("OCSP_VERIFY_FLAGS");
+            cmd.setValue("16");
+            conf.addCmd(cmd);
+        }
         connector.addSslHostConfig(sslHostConfig);
     }
 
@@ -359,12 +405,114 @@ public class TestOcspIntegration extends TomcatBaseTest {
         }
     }
 
+    /*
+     * The OpenSSL based implementations reject OCSP responses that were
+     * produced more than 15 minutes ago. When the key of the OCSP responder is
+     * available (generate-ocsp-test-artifacts.sh provides it), the pre-generated
+     * response is updated so it is produced now and it is then signed again.
+     */
+    private static byte[] refreshResponse(byte[] ocspResponse) throws Exception {
+        byte[] der = ocspResponse.clone();
+        File keyFile = new File(getPath(OCSP_RESPONDER_KEY_PATH));
+        if (!keyFile.isFile()) {
+            return der;
+        }
+        byte[] now = GENERALIZED_TIME.format(Instant.now()).getBytes(StandardCharsets.US_ASCII);
+        int tbsStart = locateTbsResponseData(der);
+        int[] element = parseElement(der, tbsStart);            // tbsResponseData
+        int tbsEnd = element[0] + element[1];
+        int pos = element[0];
+        if ((der[pos] & 0xFF) == 0xA0) {
+            pos = skipElement(der, pos);                        // version
+        }
+        pos = skipElement(der, pos);                            // responderID
+        setTime(der, pos, now);                                 // producedAt
+        pos = skipElement(der, pos);
+        element = parseElement(der, pos);                       // responses
+        pos = element[0];
+        int responsesEnd = element[0] + element[1];
+        while (pos < responsesEnd) {
+            element = parseElement(der, pos);                   // SingleResponse
+            int singlePos = skipElement(der, element[0]);       // certID
+            singlePos = skipElement(der, singlePos);            // certStatus
+            setTime(der, singlePos, now);                       // thisUpdate
+            pos = element[0] + element[1];
+        }
+        Signature signature = Signature.getInstance("SHA256withRSA");
+        signature.initSign(new PEMFile(keyFile.getAbsolutePath()).getPrivateKey());
+        signature.update(der, tbsStart, tbsEnd - tbsStart);
+        byte[] value = signature.sign();
+        pos = skipElement(der, tbsEnd);                         // signatureAlgorithm
+        element = parseElement(der, pos);                       // signature
+        // The first byte of the BIT STRING is the number of unused bits
+        Assert.assertEquals(element[1] - 1, value.length);
+        System.arraycopy(value, 0, der, element[0] + 1, value.length);
+        return der;
+    }
+
+    private static void setTime(byte[] der, int offset, byte[] time) {
+        // GeneralizedTime with the format YYYYMMDDHHMMSSZ
+        Assert.assertEquals(0x18, der[offset]);
+        Assert.assertEquals(time.length, der[offset + 1]);
+        System.arraycopy(time, 0, der, offset + 2, time.length);
+    }
+
+    /*
+     * Modifies the signature of the BasicOCSPResponse contained in the provided
+     * DER encoded OCSPResponse without changing the length of any element.
+     */
+    private static void tamperSignature(byte[] der) {
+        int pos = skipElement(der, locateTbsResponseData(der)); // tbsResponseData
+        pos = skipElement(der, pos);                            // signatureAlgorithm
+        int[] element = parseElement(der, pos);                 // signature
+        // The last byte of the signature value
+        der[element[0] + element[1] - 1] ^= 0x01;
+    }
+
+    /*
+     * Returns the offset of the tbsResponseData of the BasicOCSPResponse
+     * contained in the provided DER encoded OCSPResponse.
+     */
+    private static int locateTbsResponseData(byte[] der) {
+        int[] element = parseElement(der, 0);                   // OCSPResponse
+        int pos = skipElement(der, element[0]);                 // responseStatus
+        element = parseElement(der, pos);                       // [0] responseBytes
+        element = parseElement(der, element[0]);                // ResponseBytes
+        pos = skipElement(der, element[0]);                     // responseType
+        element = parseElement(der, pos);                       // response
+        element = parseElement(der, element[0]);                // BasicOCSPResponse
+        return element[0];
+    }
+
+    /*
+     * Returns the offset of the content and the length of the content of the
+     * DER element (with a single byte tag) that starts at the provided offset.
+     */
+    private static int[] parseElement(byte[] der, int offset) {
+        int pos = offset + 1;
+        int length = der[pos++] & 0xFF;
+        if (length > 0x80) {
+            int lengthBytes = length & 0x7F;
+            length = 0;
+            for (int i = 0; i < lengthBytes; i++) {
+                length = (length << 8) | (der[pos++] & 0xFF);
+            }
+        }
+        return new int[] { pos, length };
+    }
+
+    private static int skipElement(byte[] der, int offset) {
+        int[] element = parseElement(der, offset);
+        return element[0] + element[1];
+    }
+
     private static class FakeOcspResponder implements Closeable {
         private final byte[] ocspResponse;
         private HttpServer server;
         private int port;
         private boolean strictPath = false;
         private String path = "/ocsp";
+        private boolean tamperSignature = false;
 
         FakeOcspResponder(boolean strictPath, String path, byte[] ocspResponse, int port) {
             this(ocspResponse, port);
@@ -388,7 +536,15 @@ public class TestOcspIntegration extends TomcatBaseTest {
                         return;
                     }
                 }
-                byte[] body = ocspResponse;
+                byte[] body;
+                try {
+                    body = refreshResponse(ocspResponse);
+                } catch (Exception e) {
+                    throw new IOException(e);
+                }
+                if (tamperSignature) {
+                    tamperSignature(body);
+                }
                 Headers headers = httpExchange.getResponseHeaders();
                 headers.add("Content-Type", "application/ocsp-response");
                 httpExchange.sendResponseHeaders(HttpServletResponse.SC_OK, body.length);
